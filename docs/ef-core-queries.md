@@ -1,7 +1,7 @@
 # EF Core queries: counting what they cost
 
 Query timings change with the machine, the data and the cache. Round trips and rows do not, so these
-tests count them with a `DbCommandInterceptor`. The code is in
+tests capture each command with a `DbCommandInterceptor` and replay it to count its rows. The code is in
 [`EfCoreQueryTests.cs`](../tests/FailureModes.Tests/EfCoreQueryTests.cs).
 
 The data is 20 orders, each with 10 lines and 10 notes. The provider is Npgsql with EF Core 10.

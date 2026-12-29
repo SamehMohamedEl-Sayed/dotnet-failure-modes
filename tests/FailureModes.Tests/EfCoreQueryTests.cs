@@ -22,7 +22,7 @@ public sealed class EfCoreQueryTests(PostgresFixture postgres, ITestOutputHelper
             await db.Lines.AsNoTracking().Where(x => x.OrderId == order.Id).ToListAsync();
         }
 
-        Assert.Equal((1 + Orders, Orders + (Orders * Lines)), (meter.Commands, meter.Rows));
+        Assert.Equal((1 + Orders, Orders + (Orders * Lines)), (meter.Commands, await meter.CountRowsAsync(connection)));
     }
 
     [Fact]
@@ -34,7 +34,7 @@ public sealed class EfCoreQueryTests(PostgresFixture postgres, ITestOutputHelper
         var totals = await db.Orders.Select(x => new { x.Id, Total = x.Lines.Sum(l => l.Quantity) }).ToListAsync();
 
         Assert.Equal(Orders, totals.Count);
-        Assert.Equal((1, Orders), (meter.Commands, meter.Rows));
+        Assert.Equal((1, Orders), (meter.Commands, await meter.CountRowsAsync(connection)));
     }
 
     [Fact]
@@ -45,7 +45,7 @@ public sealed class EfCoreQueryTests(PostgresFixture postgres, ITestOutputHelper
 
         await db.Orders.AsNoTracking().Include(x => x.Lines).Include(x => x.Notes).ToListAsync();
 
-        Assert.Equal((1, Orders * Lines * Notes), (meter.Commands, meter.Rows)); // 2,000 rows for 420 entities.
+        Assert.Equal((1, Orders * Lines * Notes), (meter.Commands, await meter.CountRowsAsync(connection))); // 2,000 rows for 420 entities.
     }
 
     [Fact]
@@ -56,7 +56,7 @@ public sealed class EfCoreQueryTests(PostgresFixture postgres, ITestOutputHelper
 
         await db.Orders.AsNoTracking().AsSplitQuery().Include(x => x.Lines).Include(x => x.Notes).ToListAsync();
 
-        Assert.Equal((3, Orders + (Orders * Lines) + (Orders * Notes)), (meter.Commands, meter.Rows));
+        Assert.Equal((3, Orders + (Orders * Lines) + (Orders * Notes)), (meter.Commands, await meter.CountRowsAsync(connection)));
     }
 
     [Fact]
@@ -132,26 +132,40 @@ public sealed class EfCoreQueryTests(PostgresFixture postgres, ITestOutputHelper
         return (connection, new Meter());
     }
 
-    /// <summary>Counts commands sent and rows read by EF Core.</summary>
+    /// <summary>
+    /// Captures every command EF Core sends, then replays them to count the rows the database returns.
+    /// EF Core's own ReadCount is not used because it leaves out the child readers of a split query.
+    /// </summary>
     private sealed class Meter : DbCommandInterceptor
     {
-        public int Commands { get; private set; }
+        private readonly List<NpgsqlCommand> _sent = [];
 
-        public int Rows { get; private set; }
+        public int Commands => _sent.Count;
 
-        public override ValueTask<DbDataReader> ReaderExecutedAsync(
-            DbCommand command, CommandExecutedEventData eventData, DbDataReader result, CancellationToken cancellationToken = default)
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
         {
-            Commands++;
+            _sent.Add(((NpgsqlCommand)command).Clone());
             return ValueTask.FromResult(result);
         }
 
-        public override InterceptionResult DataReaderDisposing(
-            DbCommand command, DataReaderDisposingEventData eventData, InterceptionResult result)
+        public async Task<int> CountRowsAsync(string connectionString)
         {
-            // ReadCount includes the final read that returns false.
-            Rows += eventData.ReadCount - 1;
-            return result;
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            var rows = 0;
+            foreach (var command in _sent)
+            {
+                command.Connection = connection;
+                command.Transaction = null;
+                await using var reader = await command.ExecuteReaderAsync();
+                while (await reader.ReadAsync())
+                {
+                    rows++;
+                }
+            }
+
+            return rows;
         }
     }
 

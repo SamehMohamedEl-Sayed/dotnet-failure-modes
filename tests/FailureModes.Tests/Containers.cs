@@ -1,4 +1,4 @@
-using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using StackExchange.Redis;
 using Testcontainers.PostgreSql;
 using Testcontainers.RabbitMq;
@@ -11,7 +11,27 @@ public sealed class PostgresFixture : IAsyncLifetime
 {
     private readonly PostgreSqlContainer _container = new PostgreSqlBuilder("postgres:17-alpine").Build();
 
-    public Task InitializeAsync() => _container.StartAsync();
+    public async Task InitializeAsync()
+    {
+        await _container.StartAsync();
+
+        // The container's readiness check runs inside it. On a busy machine the port forwarded to the
+        // host opens later, so wait until a connection from here works too.
+        var probe = new NpgsqlConnectionStringBuilder(_container.GetConnectionString()) { Timeout = 5, Pooling = false };
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await using var connection = new NpgsqlConnection(probe.ConnectionString);
+                await connection.OpenAsync();
+                return;
+            }
+            catch (NpgsqlException) when (attempt < 12)
+            {
+                await Task.Delay(500);
+            }
+        }
+    }
 
     public Task DisposeAsync() => _container.DisposeAsync().AsTask();
 
@@ -19,7 +39,7 @@ public sealed class PostgresFixture : IAsyncLifetime
     {
         var name = $"t{Guid.NewGuid():N}";
         await _container.ExecScriptAsync($"CREATE DATABASE {name};");
-        return new Npgsql.NpgsqlConnectionStringBuilder(_container.GetConnectionString()) { Database = name }.ConnectionString;
+        return new NpgsqlConnectionStringBuilder(_container.GetConnectionString()) { Database = name }.ConnectionString;
     }
 }
 
